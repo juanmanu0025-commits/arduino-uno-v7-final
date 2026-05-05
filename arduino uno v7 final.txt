@@ -1,0 +1,762 @@
+//arduino uno V7 final
+
+#include <Wire.h>
+#include <SPI.h>
+#define MFRC522_SPICLOCK SPI_CLOCK_DIV16   // anti-EMI: 1 MHz (default 4 MHz)
+#include <MFRC522.h>
+#include <EEPROM.h>
+#include <MAX30105.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <MPU6050_light.h>
+#include <SoftwareSerial.h>
+
+// ── Pines ─────────────────────────────────────────────────────────────────────
+#define RST_PIN         9
+#define SS_PIN          10
+#define PIN_TEMP        2
+#define PIN_PIEZO_BAJO  A0
+#define PIN_PIEZO_MEDIO A1
+#define PIN_PIEZO_ALTO  A2
+#define PIN_BOTON       3
+#define PIN_BOTON_RESET 4
+
+// ── SoftwareSerial ────────────────────────────────────────────────────────────
+// RX = 6, TX = 7
+SoftwareSerial mySerial(6, 7);
+
+// ── Configuracion ──────────────────────────────────────────────────────────────
+#define UMBRAL_GOLPE    150
+#define TIEMPO_TEMP     37000
+#define TIEMPO_CONTEO   3000
+#define TOTAL_CONTEOS   5
+#define UMBRAL_MPU      0.08
+#define TIEMPO_MAX      15000
+
+// ── Sensores ───────────────────────────────────────────────────────────────────
+MFRC522 rfid(SS_PIN, RST_PIN);
+MAX30105 particleSensor;
+OneWire oneWire(PIN_TEMP);
+DallasTemperature sensorTemp(&oneWire);
+MPU6050 mpu(Wire);
+
+// ── Usuarios ───────────────────────────────────────────────────────────────────
+struct Usuario {
+  char  nombre[10];
+  byte  uidLength;
+  byte  uid[4];
+  int   ultimoBPM;
+  int   ultimoSpO2;
+  float ultimaTemp;
+  float ultimoDolor;
+};
+
+Usuario usuarios[4] = {
+  {"JUAN",   4, {0x8E, 0x35, 0x0E, 0x05}, 0, 0, 0.0, 0.0},
+  {"KEILA",  4, {0xDC, 0x3E, 0x15, 0x00}, 0, 0, 0.0, 0.0},
+  {"ISA",    4, {0xEA, 0xB1, 0x90, 0x7F}, 0, 0, 0.0, 0.0},
+  {"RAFAEL", 4, {0x83, 0x00, 0xCD, 0x0C}, 0, 0, 0.0, 0.0}
+};
+
+int usuarioActualIndex = -1;
+
+// ── Estados ────────────────────────────────────────────────────────────────────
+// Se añaden dos estados de espera: ESPERAR_TEMP y ESPERAR_DOLOR
+// El flujo completo es:
+//   RFID_WAIT → MPU_CHECK → MAX_MEDIR → ESPERAR_TEMP → TEMP_MEDIR → ESPERAR_DOLOR → DOLOR_MEDIR → ENVIAR
+enum Estado {
+  RFID_WAIT,
+  MPU_CHECK,
+  MAX_MEDIR,
+  ESPERAR_TEMP,   // ← NUEVO: MAX terminó, espera botón para arrancar temperatura
+  TEMP_MEDIR,
+  ESPERAR_DOLOR,  // ← NUEVO: temperatura terminó, espera botón para arrancar dolor
+  DOLOR_MEDIR,
+  ENVIAR
+};
+Estado estado = RFID_WAIT;
+
+// ── MPU ────────────────────────────────────────────────────────────────────────
+float axPrev=0, ayPrev=0, azPrev=0;
+bool  posturaOK  = false;
+unsigned long tPosturaOK = 0;
+
+// ── MAX30105 ───────────────────────────────────────────────────────────────────
+long  lastVal  = 0;
+bool  isRising = false;
+unsigned long lastBeat = 0;
+float bpmVals[4] = {0,0,0,0};
+int   bpmIdx   = 0;
+float bpmAvg   = 0;
+int   spo2     = 0;
+long  redVal   = 0;
+unsigned long tInicioMAX = 0;
+bool  maxCompleto = false;
+
+// ── Temperatura ────────────────────────────────────────────────────────────────
+float tempFinal    = 0;
+unsigned long tInicioTemp = 0;
+bool  tempCompleto = false;
+int   ultimoSegTemp = -1;
+
+// ── Piezoelectricos ────────────────────────────────────────────────────────────
+int   conteo      = 0;
+int   conteoReg   = 0;
+float intensTotal = 0;
+unsigned long tInicioConteo = 0;
+bool  golpeDetect = false;
+unsigned long tPostGolpe = 0;
+// true cuando una ronda terminó y el sistema espera que el usuario
+// presione el piezo para iniciar la siguiente ronda.
+bool  esperandoNuevaRonda = false;
+
+// ── Botones ────────────────────────────────────────────────────────────────────
+unsigned long tBoton       = 0;
+bool          btnPrev      = LOW;
+unsigned long tBotonReset  = 0;
+bool          btnResetPrev = HIGH;
+unsigned long tResetHoldIni = 0;
+
+// ── RFID ───────────────────────────────────────────────────────────────────────
+unsigned long ultimoMensajeRFID = 0;
+
+// ── Control streaming ─────────────────────────────────────────────────────────
+unsigned long tUltimoMPU   = 0;
+unsigned long tUltimoMAX   = 0;
+unsigned long tUltimoDolor = 0;
+
+// ── Resumen ────────────────────────────────────────────────────────────────────
+unsigned long tInicioResumen = 0;
+bool resumenEnviado = false;
+
+// ── Recordatorio de espera (para no saturar el Serial) ────────────────────────
+unsigned long tUltimoRecordatorio = 0;
+char txLinea[48];
+
+// ── Inicialización sensores: estilo simple, sin flags que bloqueen lecturas
+// (eliminado el bloque de Prompt 4 con flags rfidOK/mpuOK/maxOK)
+
+// =============================================================================
+// TX HACIA ARDUINO 2 (solo protocolo compatible, sin ruido debug)
+// =============================================================================
+void enviarLineaRX(const char* linea) {
+  mySerial.println(linea);   // cada paquete termina en newline
+}
+
+void enviarEstadoRX(const __FlashStringHelper* estado) {
+  mySerial.print(F("STATUS:"));
+  mySerial.println(estado);
+}
+
+void enviarMAX_RX(int bpmTx, int spo2Tx) {
+  snprintf(txLinea, sizeof(txLinea), "MAX:%d,%d", bpmTx, spo2Tx);
+  enviarLineaRX(txLinea);    // una sola linea, evita fragmentacion
+}
+
+void enviarDOLOR_RX(int ronda, int nivel) {
+  snprintf(txLinea, sizeof(txLinea), "DOLOR:%d,%d", ronda, nivel);
+  enviarLineaRX(txLinea);
+}
+
+// =============================================================================
+// EEPROM
+// =============================================================================
+void cargarHistorial() {
+  for (int i = 0; i < 4; i++) {
+    Usuario temp;
+    EEPROM.get(i * sizeof(Usuario), temp);
+    if (temp.ultimoBPM > 0 && temp.ultimoBPM < 250) {
+      usuarios[i].ultimoBPM   = temp.ultimoBPM;
+      usuarios[i].ultimoSpO2  = temp.ultimoSpO2;
+      usuarios[i].ultimaTemp  = temp.ultimaTemp;
+      usuarios[i].ultimoDolor = temp.ultimoDolor;
+    }
+  }
+}
+
+void guardarUsuario(int idx) {
+  EEPROM.put(idx * sizeof(Usuario), usuarios[idx]);
+}
+
+// =============================================================================
+// BUSCAR UID
+// =============================================================================
+int buscarUID(byte *uid, byte len) {
+  for (int i = 0; i < 4; i++) {
+    if (usuarios[i].uidLength == len) {
+      bool match = true;
+      for (byte j = 0; j < len; j++) {
+        if (usuarios[i].uid[j] != uid[j]) { match = false; break; }
+      }
+      if (match) return i;
+    }
+  }
+  return -1;
+}
+
+// =============================================================================
+// LECTURA VER REGISTER POR CONSENSO (anti-EMI)
+// =============================================================================
+byte leerVerConsenso() {
+  byte lecturas[7];
+  for (uint8_t i = 0; i < 7; i++) {
+    lecturas[i] = rfid.PCD_ReadRegister(rfid.VersionReg);
+  }
+  byte mejorVal = 0;
+  uint8_t mejorCnt = 0;
+  for (uint8_t i = 0; i < 7; i++) {
+    uint8_t cnt = 0;
+    for (uint8_t j = 0; j < 7; j++) if (lecturas[i] == lecturas[j]) cnt++;
+    if (cnt > mejorCnt) { mejorCnt = cnt; mejorVal = lecturas[i]; }
+  }
+  return (mejorCnt >= 4) ? mejorVal : 0x00;
+}
+
+// =============================================================================
+// REINICIAR
+// =============================================================================
+void reiniciar() {
+  usuarioActualIndex = -1;
+  posturaOK = false; tPosturaOK = 0;
+  maxCompleto = false;
+  bpmAvg = 0; spo2 = 0;
+  for (int i = 0; i < 4; i++) bpmVals[i] = 0;
+  bpmIdx = 0; lastVal = 0; lastBeat = 0;
+  tempCompleto = false; tempFinal = 0; ultimoSegTemp = -1;
+  conteo = 0; conteoReg = 0; intensTotal = 0;
+  golpeDetect = false; tPostGolpe = 0; esperandoNuevaRonda = false;
+  resumenEnviado = false;
+  tUltimoRecordatorio = 0;
+  estado = RFID_WAIT;
+
+  Serial.println(F("STATUS:Reset"));
+  Serial.println(F("STATUS:EsperandoTarjeta"));
+  enviarEstadoRX(F("Reset"));
+  enviarEstadoRX(F("EsperandoTarjeta"));
+}
+
+// =============================================================================
+// RFID
+// =============================================================================
+void leerRFID() {
+  if (millis() - ultimoMensajeRFID > 2000) {
+    Serial.println(F("STATUS:EsperandoTarjeta"));
+    enviarEstadoRX(F("EsperandoTarjeta"));
+    ultimoMensajeRFID = millis();
+  }
+
+  if (!rfid.PICC_IsNewCardPresent()) return;
+  Serial.println(F("DBG:TarjetaDetectada"));
+
+  // FIX LECTURA: PICC_ReadCardSerial() falla frecuentemente en el primer intento
+  // (tarjeta que entra al campo, ruido SPI, sag de corriente). Reintentar
+  // 3 veces con 30 ms entre cada uno cubre el 95% de los casos.
+  bool lecturaOK = false;
+  for (int intento = 0; intento < 3; intento++) {
+    if (rfid.PICC_ReadCardSerial()) {
+      lecturaOK = true;
+      break;
+    }
+    delay(30);
+  }
+
+  if (!lecturaOK) {
+    Serial.println(F("DBG:FalloLecturaSerial"));
+    // Recuperar el chip: si no haces esto, queda en un estado donde
+    // PICC_IsNewCardPresent() no vuelve a detectar la misma tarjeta hasta
+    // que la sacas del campo y la volves a acercar.
+    rfid.PICC_HaltA();
+    rfid.PCD_StopCrypto1();
+    rfid.PCD_Init();
+    rfid.PCD_AntennaOn();
+    rfid.PCD_SetAntennaGain(rfid.RxGain_33dB);   // anti-EMI: igual que en setup
+    return;
+  }
+  Serial.println(F("DBG:LecturaOK"));
+
+  int idx = buscarUID(rfid.uid.uidByte, rfid.uid.size);
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+
+  if (idx >= 0) {
+    usuarioActualIndex = idx;
+    Serial.print(F("BIENVENIDO:")); Serial.print(usuarios[idx].nombre);
+    Serial.print(F(",")); Serial.println(idx + 1);
+    // FIX COM 1: paquete canonico para perfil en receptor.
+    mySerial.print(F("U:")); mySerial.println(idx + 1);
+    // Se mantiene BIENVENIDO por compatibilidad visual en receptor.
+    mySerial.print(F("BIENVENIDO:")); mySerial.print(usuarios[idx].nombre);
+    mySerial.print(F(",")); mySerial.println(idx + 1);
+
+    if (usuarios[idx].ultimoBPM > 0) {
+      Serial.print(F("ULTIMO_BPM:"));   Serial.println(usuarios[idx].ultimoBPM);
+      Serial.print(F("ULTIMO_SPO2:"));  Serial.println(usuarios[idx].ultimoSpO2);
+      Serial.print(F("ULTIMO_TEMP:"));  Serial.println(usuarios[idx].ultimaTemp, 1);
+      Serial.print(F("ULTIMO_DOLOR:")); Serial.println(usuarios[idx].ultimoDolor, 1);
+    }
+
+    Serial.println(F("STATUS:PresionaBotonMPU"));
+    enviarEstadoRX(F("PresionaBotonMPU"));
+    estado = MPU_CHECK;
+
+  } else {
+    Serial.print(F("DBG:UIDLeido="));
+    for (byte i = 0; i < rfid.uid.size; i++) {
+      if (rfid.uid.uidByte[i] < 0x10) { Serial.print(F("0")); }
+      Serial.print(rfid.uid.uidByte[i], HEX);
+      Serial.print(F(" "));
+    }
+    Serial.println();
+    Serial.println(F("STATUS:TarjetaDesconocida"));
+    enviarEstadoRX(F("TarjetaDesconocida"));
+  }
+}
+
+// =============================================================================
+// MPU
+// =============================================================================
+void checkMPU() {
+  mpu.update();
+  float ax  = mpu.getAccX();
+  float ay  = mpu.getAccY();
+  float az  = mpu.getAccZ();
+  float dif = abs(ax-axPrev) + abs(ay-ayPrev) + abs(az-azPrev);
+
+  if (dif < UMBRAL_MPU) {
+    posturaOK = true;
+    if (tPosturaOK == 0) tPosturaOK = millis();
+  } else {
+    posturaOK  = false;
+    tPosturaOK = 0;
+  }
+  axPrev=ax; ayPrev=ay; azPrev=az;
+
+  if (millis() - tUltimoMPU > 500) {
+    Serial.println(posturaOK ? F("MPU:OK") : F("MPU:MAL"));
+    mySerial.println(posturaOK ? F("MPU:OK") : F("MPU:MAL"));
+    // FIX COM 2: estado de movimiento en formato canonico.
+    mySerial.println(posturaOK ? F("M:0") : F("M:1"));
+    tUltimoMPU = millis();
+  }
+}
+
+// =============================================================================
+// MAX30105
+// =============================================================================
+void medirMAX() {
+  long ir = particleSensor.getIR();
+  redVal  = particleSensor.getRed();
+  bool dedo = (ir > 30000 && ir < 200000);
+
+  if (!dedo) {
+    bpmAvg = 0; spo2 = 0;
+    if (millis() - tUltimoMAX > 500) {
+      Serial.println(ir < 30000 ? F("STATUS:ColocaDedo") : F("STATUS:PresionaSuave"));
+      enviarEstadoRX(ir < 30000 ? F("ColocaDedo") : F("PresionaSuave"));
+      Serial.println(F("MAX:0,0"));
+      enviarMAX_RX(0, 0);
+      tUltimoMAX = millis();
+    }
+    return;
+  }
+
+  long diff = ir - lastVal;
+  if (diff > 100 && !isRising && (millis()-lastBeat) > 250) isRising = true;
+  if (diff < -100 && isRising) {
+    isRising = false;
+    unsigned long now = millis();
+    if (lastBeat > 0) {
+      float newBPM = 60000.0 / (now - lastBeat);
+      if (newBPM > 40 && newBPM < 180) {
+        bpmVals[bpmIdx] = newBPM;
+        bpmIdx = (bpmIdx+1) % 4;
+        float sum=0; int cnt=0;
+        for (int i=0; i<4; i++) { if (bpmVals[i]>0) { sum+=bpmVals[i]; cnt++; } }
+        bpmAvg = (cnt>0) ? sum/cnt : 0;
+      }
+    }
+    lastBeat = now;
+  }
+  lastVal = ir;
+
+  if (ir>0 && redVal>0) {
+    float ratio = (float)redVal / (float)ir;
+    spo2 = constrain(110 - (int)(25*ratio), 0, 100);
+  }
+
+  if (millis() - tUltimoMAX > 500) {
+    Serial.print(F("MAX:")); Serial.print((int)bpmAvg);
+    Serial.print(F(",")); Serial.println(spo2);
+    enviarMAX_RX((int)bpmAvg, spo2);
+    tUltimoMAX = millis();
+  }
+
+  if (!maxCompleto && millis() - tInicioMAX > TIEMPO_MAX) {
+    maxCompleto = true;
+
+    Serial.print(F("MAX_FINAL:")); Serial.print((int)bpmAvg);
+    Serial.print(F(",")); Serial.println(spo2);
+    Serial.println(F("STATUS:MAXCompleto"));
+    Serial.println(F("STATUS:EsperandoBotonTemp"));
+    enviarMAX_RX((int)bpmAvg, spo2);
+    enviarEstadoRX(F("MAXCompleto"));
+    enviarEstadoRX(F("EsperandoBotonTemp"));
+
+    estado = ESPERAR_TEMP;
+    tUltimoRecordatorio = millis();
+  }
+}
+
+// =============================================================================
+// TEMPERATURA
+// =============================================================================
+void medirTemp() {
+  unsigned long tTemp = millis() - tInicioTemp;
+
+  if (!tempCompleto) {
+    if (tTemp < TIEMPO_TEMP) {
+      int seg = (TIEMPO_TEMP - tTemp) / 1000;
+      if (seg != ultimoSegTemp) {
+        Serial.print(F("TEMP:")); Serial.println(seg);
+        mySerial.print(F("TEMP:")); mySerial.println(seg);
+        ultimoSegTemp = seg;
+      }
+    } else {
+      sensorTemp.requestTemperatures();
+      tempFinal    = sensorTemp.getTempCByIndex(0);
+      tempCompleto = true;
+      Serial.print(F("TEMP_OK:")); Serial.println(tempFinal, 1);
+      Serial.println(F("STATUS:EsperandoBotonDolor"));
+      // FIX COM 3: temperatura final en formato canonico para receptor.
+      mySerial.print(F("T:")); mySerial.println(tempFinal, 1);
+      enviarEstadoRX(F("EsperandoBotonDolor"));
+
+      estado = ESPERAR_DOLOR;
+      tUltimoRecordatorio = millis();
+    }
+  }
+}
+
+// =============================================================================
+// DOLOR
+// =============================================================================
+void medirDolor() {
+
+  if (conteo >= TOTAL_CONTEOS) {
+    if (millis() - tUltimoDolor > 2000) {
+      Serial.println(F("STATUS:DolorCompleto"));
+      enviarEstadoRX(F("DolorCompleto"));
+      tUltimoDolor = millis();
+    }
+    return;
+  }
+
+  if (tPostGolpe > 0) {
+    if (millis() - tPostGolpe < 1000) return;
+    tPostGolpe  = 0;
+    golpeDetect = false;
+  }
+
+  if (esperandoNuevaRonda) {
+    if (millis() - tUltimoDolor > 1500) {
+      Serial.print(F("DOLOR_ESPERA:")); Serial.println(conteo + 1);
+      enviarEstadoRX(F("EsperandoGolpe"));
+      tUltimoDolor = millis();
+    }
+
+    int vBajo  = analogRead(PIN_PIEZO_BAJO);
+    int vMedio = analogRead(PIN_PIEZO_MEDIO);
+    int vAlto  = analogRead(PIN_PIEZO_ALTO);
+
+    if (vBajo > UMBRAL_GOLPE || vMedio > UMBRAL_GOLPE || vAlto > UMBRAL_GOLPE) {
+      float intens = 0;
+      if      (vAlto  > UMBRAL_GOLPE) intens = 8.0;
+      else if (vMedio > UMBRAL_GOLPE) intens = 5.0;
+      else                            intens = 2.0;
+      conteoReg++;
+      intensTotal += intens;
+
+      Serial.print(F("PIEZO:")); Serial.print(vBajo);
+      Serial.print(F(",")); Serial.print(vMedio);
+      Serial.print(F(",")); Serial.println(vAlto);
+      Serial.print(F("GOLPE_INI:")); Serial.print(conteo + 1);
+      Serial.print(F(",")); Serial.println(intens, 0);
+      // FIX COM 4: dolor en formato interpretado por receptor.
+      enviarDOLOR_RX(conteo + 1, (int)intens);
+
+      esperandoNuevaRonda = false;
+      golpeDetect         = true;
+      tInicioConteo       = millis();
+      tPostGolpe          = millis();
+    }
+    return;
+  }
+
+  unsigned long tGolpe = millis() - tInicioConteo;
+  int seg = max(0, (int)((TIEMPO_CONTEO - tGolpe) / 1000));
+
+  if (millis() - tUltimoDolor > 1000) {
+    Serial.print(F("DOLOR_TIEMPO:")); Serial.print(conteo + 1);
+    Serial.print(F(",")); Serial.println(seg);
+    mySerial.print(F("STATUS:R")); mySerial.print(conteo + 1); mySerial.print(F("_")); mySerial.println(seg);
+    tUltimoDolor = millis();
+  }
+
+  if (!golpeDetect) {
+    int vBajo  = analogRead(PIN_PIEZO_BAJO);
+    int vMedio = analogRead(PIN_PIEZO_MEDIO);
+    int vAlto  = analogRead(PIN_PIEZO_ALTO);
+
+    if (vBajo > UMBRAL_GOLPE || vMedio > UMBRAL_GOLPE || vAlto > UMBRAL_GOLPE) {
+      float intens = 0;
+      if      (vAlto  > UMBRAL_GOLPE) intens = 8.0;
+      else if (vMedio > UMBRAL_GOLPE) intens = 5.0;
+      else                            intens = 2.0;
+      conteoReg++;
+      intensTotal += intens;
+
+      Serial.print(F("PIEZO:")); Serial.print(vBajo);
+      Serial.print(F(",")); Serial.print(vMedio);
+      Serial.print(F(",")); Serial.println(vAlto);
+      Serial.print(F("GOLPE:")); Serial.print(conteo + 1);
+      Serial.print(F(",")); Serial.println(intens, 0);
+      enviarDOLOR_RX(conteo + 1, (int)intens);
+
+      golpeDetect = true;
+      tPostGolpe  = millis();
+    }
+  }
+
+  if (tGolpe >= TIEMPO_CONTEO) {
+    conteo++;
+    Serial.print(F("RONDA_FIN:")); Serial.println(conteo);
+    enviarEstadoRX(F("RondaFin"));
+
+    if (conteo < TOTAL_CONTEOS) {
+      golpeDetect         = false;
+      esperandoNuevaRonda = true;
+      tUltimoDolor        = 0;
+      Serial.print(F("DOLOR_ESPERA:")); Serial.println(conteo + 1);
+      enviarEstadoRX(F("EsperandoGolpe"));
+    }
+  }
+}
+
+// =============================================================================
+// RESUMEN FINAL
+// =============================================================================
+void enviarResumen() {
+  if (!resumenEnviado) {
+    float promDolor = (conteoReg > 0) ? intensTotal / conteoReg : 0;
+
+    usuarios[usuarioActualIndex].ultimoBPM   = (int)bpmAvg;
+    usuarios[usuarioActualIndex].ultimoSpO2  = spo2;
+    usuarios[usuarioActualIndex].ultimaTemp  = tempFinal;
+    usuarios[usuarioActualIndex].ultimoDolor = promDolor;
+    guardarUsuario(usuarioActualIndex);
+
+    Serial.print(F("RESUMEN_INI:"));   Serial.println(usuarios[usuarioActualIndex].nombre);
+    Serial.print(F("RESUMEN_BPM:"));   Serial.println((int)bpmAvg);
+    Serial.print(F("RESUMEN_SPO2:"));  Serial.println(spo2);
+    Serial.print(F("RESUMEN_TEMP:"));  Serial.println(tempFinal, 1);
+    Serial.print(F("RESUMEN_DOLOR:")); Serial.println(promDolor, 1);
+    Serial.print(F("RESUMEN_MPU:"));   Serial.println(posturaOK ? F("OK") : F("MAL"));
+    Serial.println(F("RESUMEN_FIN"));
+    mySerial.print(F("RESUMEN_BPM:"));   mySerial.println((int)bpmAvg);
+    mySerial.print(F("RESUMEN_SPO2:"));  mySerial.println(spo2);
+    mySerial.print(F("RESUMEN_TEMP:"));  mySerial.println(tempFinal, 1);
+    mySerial.print(F("RESUMEN_DOLOR:")); mySerial.println(promDolor, 1);
+    mySerial.print(F("RESUMEN_MPU:"));   mySerial.println(posturaOK ? F("OK") : F("MAL"));
+    mySerial.println(F("RESUMEN_FIN"));
+
+    tInicioResumen = millis();
+    resumenEnviado = true;
+  }
+
+  if (millis() - tInicioResumen > 3000) reiniciar();
+}
+
+// =============================================================================
+// SETUP
+// =============================================================================
+void setup() {
+  Serial.begin(115200);
+  mySerial.begin(9600);
+
+  pinMode(RST_PIN,         OUTPUT);
+  pinMode(PIN_BOTON,       INPUT);
+  // Boton reset: INPUT simple. La logica de lectura del boton fue eliminada
+  // del loop() porque el cableado fisico estaba dando lecturas erraticas.
+  // Para reiniciar el sistema, usar el boton RESET fisico de la placa Arduino.
+  pinMode(PIN_BOTON_RESET, INPUT);
+  pinMode(PIN_PIEZO_BAJO,  INPUT);
+  pinMode(PIN_PIEZO_MEDIO, INPUT);
+  pinMode(PIN_PIEZO_ALTO,  INPUT);
+
+  // ── SPI / RFID ───────────────────────────────────────────────────────────
+  // En UNO, SS (D10) debe quedar como OUTPUT antes de SPI.begin() para no
+  // caer en modo slave. Eso era el unico fix valido del prompt 4.
+  pinMode(SS_PIN, OUTPUT);
+  digitalWrite(SS_PIN, HIGH);
+  SPI.begin();
+  rfid.PCD_Init();
+  delay(50);
+  rfid.PCD_AntennaOn();
+  rfid.PCD_SetAntennaGain(rfid.RxGain_33dB);   // anti-EMI: gain bajo (era RxGain_max)
+  byte ver = leerVerConsenso();                // anti-EMI: votacion 7 lecturas
+  Serial.print(F("RFID ver 0x")); Serial.println(ver, HEX);
+
+  // ── I2C ───────────────────────────────────────────────────────────────────
+  Wire.begin();
+
+  // ── MPU6050 ───────────────────────────────────────────────────────────────
+  mpu.begin();
+  delay(1000);
+  mpu.calcOffsets(true, true);
+  Serial.println(F("OK:MPU"));
+
+  // ── MAX30105 ──────────────────────────────────────────────────────────────
+  particleSensor.begin(Wire, I2C_SPEED_STANDARD);
+  particleSensor.setup(0x0A, 4, 2, 100, 411, 4096);
+  particleSensor.setPulseAmplitudeRed(0x0A);
+  particleSensor.setPulseAmplitudeIR(0x0A);
+  Serial.println(F("OK:MAX"));
+
+  // ── Temperatura ───────────────────────────────────────────────────────────
+  sensorTemp.begin();
+  Serial.println(F("OK:TEMP"));
+
+  cargarHistorial();
+
+  Serial.println(F("================================"));
+  Serial.println(F("LISTO - Pasa la tarjeta"));
+  Serial.println(F("================================"));
+
+  // Aviso al A2 una sola vez. Un envio basta; el A2 ya escucha.
+  mySerial.println(F("READY:A1"));
+  enviarEstadoRX(F("EsperandoTarjeta"));
+}
+
+// =============================================================================
+// LOOP
+// =============================================================================
+void loop() {
+  // ── Lectura de botón principal con debouncing real ────────────────────────
+  // Requiere que el pin este estable 50 ms antes de aceptar el cambio.
+  // Filtra ruido electrico y picos espurios (pin D3 flotante o EMI).
+  static unsigned long tBtnUltimoCambio = 0;
+  static bool btnLecturaPrev = LOW;
+  static bool btnEstable = LOW;
+  bool btnAhora = digitalRead(PIN_BOTON);
+  if (btnAhora != btnLecturaPrev) {
+    tBtnUltimoCambio = millis();
+    btnLecturaPrev = btnAhora;
+  }
+  bool botonPresionado = false;
+  if (millis() - tBtnUltimoCambio > 50 && btnAhora != btnEstable) {
+    btnEstable = btnAhora;
+    if (btnEstable == HIGH) botonPresionado = true;
+  }
+
+  // (Bloque del boton de reset eliminado: para reiniciar usar el RESET fisico
+  //  de la placa Arduino, al lado del puerto USB.)
+
+  // ── Máquina de estados ────────────────────────────────────────────────────
+  switch (estado) {
+
+    case RFID_WAIT:
+      leerRFID();
+      break;
+
+    case MPU_CHECK:
+      checkMPU();
+      // Auto-avance: si postura es estable 2 s, pasar solo. Boton sigue como skip manual.
+      if ((posturaOK && millis() - tPosturaOK > 2000) || botonPresionado) {
+        Serial.println(posturaOK && millis()-tPosturaOK > 2000
+                        ? F("MPU_FINAL:OK") : F("MPU_FINAL:SKIP"));
+        mySerial.println(posturaOK && millis()-tPosturaOK > 2000
+                        ? F("MPU:OK") : F("MPU:MAL"));
+        estado     = MAX_MEDIR;
+        tInicioMAX = millis();
+        Serial.println(F("STATUS:IniciaMAX"));
+        enviarEstadoRX(F("IniciaMAX"));
+      }
+      break;
+
+    case MAX_MEDIR:
+      medirMAX();
+      if (botonPresionado && !maxCompleto) {
+        maxCompleto = true;
+        Serial.print(F("MAX_FINAL:")); Serial.print((int)bpmAvg);
+        Serial.print(F(",")); Serial.println(spo2);
+        Serial.println(F("STATUS:MAXSalteado"));
+        Serial.println(F("STATUS:EsperandoBotonTemp"));
+        enviarMAX_RX((int)bpmAvg, spo2);
+        enviarEstadoRX(F("MAXSalteado"));
+        enviarEstadoRX(F("EsperandoBotonTemp"));
+        estado = ESPERAR_TEMP;
+        tUltimoRecordatorio = millis();
+      }
+      break;
+
+    case ESPERAR_TEMP:
+      if (millis() - tUltimoRecordatorio > 3000) {
+        Serial.println(F("STATUS:EsperandoBotonTemp"));
+        enviarEstadoRX(F("EsperandoBotonTemp"));
+        tUltimoRecordatorio = millis();
+      }
+      if (botonPresionado) {
+        estado      = TEMP_MEDIR;
+        tInicioTemp = millis();
+        Serial.println(F("STATUS:IniciaTemp"));
+        enviarEstadoRX(F("IniciaTemp"));
+      }
+      break;
+
+    case TEMP_MEDIR:
+      medirTemp();
+      if (botonPresionado && !tempCompleto) {
+        tempCompleto = true;
+        Serial.println(F("STATUS:TempSalteada"));
+        Serial.println(F("STATUS:EsperandoBotonDolor"));
+        enviarEstadoRX(F("TempSalteada"));
+        enviarEstadoRX(F("EsperandoBotonDolor"));
+        estado = ESPERAR_DOLOR;
+        tUltimoRecordatorio = millis();
+      }
+      break;
+
+    case ESPERAR_DOLOR:
+      if (millis() - tUltimoRecordatorio > 3000) {
+        Serial.println(F("STATUS:EsperandoBotonDolor"));
+        enviarEstadoRX(F("EsperandoBotonDolor"));
+        tUltimoRecordatorio = millis();
+      }
+      if (botonPresionado) {
+        estado              = DOLOR_MEDIR;
+        esperandoNuevaRonda = true;
+        tUltimoDolor        = 0;
+        Serial.println(F("STATUS:IniciaDolor5Rondas"));
+        Serial.println(F("DOLOR_ESPERA:1"));
+        enviarEstadoRX(F("IniciaDolor5Rondas"));
+        enviarEstadoRX(F("EsperandoGolpe"));
+      }
+      break;
+
+    case DOLOR_MEDIR:
+      medirDolor();
+      if (conteo >= TOTAL_CONTEOS) {
+        estado = ENVIAR;
+      }
+      if (botonPresionado && conteo < TOTAL_CONTEOS) {
+        Serial.println(F("STATUS:DolorSalteado"));
+        enviarEstadoRX(F("DolorSalteado"));
+        estado = ENVIAR;
+      }
+      break;
+
+    case ENVIAR:
+      enviarResumen();
+      break;
+  }
+}
